@@ -1,6 +1,8 @@
 use std::ops::Range;
 
 use gpui::{AnyElement, App, AvailableSpace, HighlightStyle, Pixels, StyledText, Window};
+use settings::Settings as _;
+use theme_settings::ThemeSettings;
 use ui::{LabelLike, prelude::*};
 
 use crate::user_message_content::{UserMessageContentLineSegment, UserMessageContentSegment};
@@ -134,13 +136,18 @@ pub(crate) fn render_sticky_user_message_preview(
     window: &mut Window,
     cx: &mut App,
 ) -> AnyElement {
+    // Match the sent message's text size (agent buffer font), not the smaller UI label size.
+    // The header renders inside `WithRemSize(rem_size)`, so convert pixels to rems against it.
+    let text_size = LabelSize::Custom(rems(
+        ThemeSettings::get_global(cx).agent_buffer_font_size(cx) / rem_size,
+    ));
     let render_text = |text: String,
                        highlights: Option<&Vec<StickyUserMessageSearchHighlight>>,
                        truncate: bool,
                        cx: &mut App| {
         let Some(highlights) = highlights.filter(|highlights| !highlights.is_empty()) else {
             let label = Label::new(text)
-                .size(LabelSize::Small)
+                .size(text_size)
                 .color(Color::Default)
                 .single_line();
             return if truncate {
@@ -169,7 +176,7 @@ pub(crate) fn render_sticky_user_message_preview(
             )
         });
         let label = LabelLike::new()
-            .size(LabelSize::Small)
+            .size(text_size)
             .color(Color::Default)
             .single_line()
             .child(StyledText::new(text).with_highlights(highlights));
@@ -215,7 +222,7 @@ pub(crate) fn render_sticky_user_message_preview(
     };
     let render_ellipsis = || {
         Label::new("…")
-            .size(LabelSize::Small)
+            .size(text_size)
             .color(Color::Muted)
             .flex_shrink_0()
             .into_any_element()

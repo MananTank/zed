@@ -11984,7 +11984,9 @@ impl ThreadView {
                                     .gap(Self::STICKY_HEADER_GAP)
                                     .px(Self::STICKY_HEADER_INNER_PADDING)
                                     .rounded_b_md()
-                                    .bg(cx.theme().colors().editor_background)
+                                    // Same opaque token as the project panel's sticky rows,
+                                    // so the thread doesn't show through on translucent themes.
+                                    .bg(cx.theme().colors().panel_overlay_background)
                                     .border_1()
                                     .border_t_0()
                                     .border_color(cx.theme().colors().border)
