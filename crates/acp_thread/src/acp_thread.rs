@@ -3883,6 +3883,10 @@ pub struct AcpThread {
     terminals: HashMap<acp_v2::TerminalId, Entity<Terminal>>,
     pending_terminal_output: HashMap<acp_v2::TerminalId, Vec<Vec<u8>>>,
     pending_terminal_exit: HashMap<acp_v2::TerminalId, acp_v1::TerminalExitStatus>,
+    /// Local patch: Claude Code backgrounded Bash commands whose output file is followed
+    /// into the terminal card, keyed by terminal. See `follow_background_task_output`.
+    background_task_outputs: HashMap<acp_v2::TerminalId, BackgroundTaskOutput>,
+    followed_background_tasks: HashSet<acp_v2::TerminalId>,
     had_error: bool,
     local_execution_error: Option<Arc<anyhow::Error>>,
     /// The user's unsent prompt text, persisted so it can be restored when reloading the thread.
@@ -4235,6 +4239,8 @@ impl AcpThread {
             terminals: HashMap::default(),
             pending_terminal_output: HashMap::default(),
             pending_terminal_exit: HashMap::default(),
+            background_task_outputs: HashMap::default(),
+            followed_background_tasks: HashSet::default(),
             had_error: false,
             local_execution_error: None,
             draft_prompt: None,
@@ -8652,11 +8658,117 @@ impl AcpThread {
     pub fn upsert_display_terminal(
         &mut self,
         terminal_id: acp_v2::TerminalId,
-        patch: DisplayTerminalPatch,
+        mut patch: DisplayTerminalPatch,
         cx: &mut Context<Self>,
     ) -> Result<()> {
-        let terminal = self.ensure_display_terminal(terminal_id, cx);
-        terminal.update(cx, |terminal, cx| terminal.apply_display_patch(patch, cx))
+        // Local patch: Claude Code reports a backgrounded Bash command as finished right away,
+        // with "Output is being written to: <path>" as its output. Hold back that exit and
+        // stream the file into the card until Claude Code appends its end marker.
+        if let MaybeUndefined::Value(output) = &patch.output
+            && let Some(output) = BackgroundTaskOutput::parse(&output.data)
+        {
+            self.background_task_outputs
+                .insert(terminal_id.clone(), output);
+        }
+        let mut follow = None;
+        if matches!(patch.exit_status, MaybeUndefined::Value(_))
+            && !self.followed_background_tasks.contains(&terminal_id)
+            && let Some(output) = self.background_task_outputs.remove(&terminal_id)
+            && let MaybeUndefined::Value(reported_exit) =
+                mem::replace(&mut patch.exit_status, MaybeUndefined::Undefined)
+        {
+            follow = Some((output, reported_exit));
+        }
+
+        let terminal = self.ensure_display_terminal(terminal_id.clone(), cx);
+        terminal.update(cx, |terminal, cx| terminal.apply_display_patch(patch, cx))?;
+
+        if let Some((output, reported_exit)) = follow {
+            self.followed_background_tasks.insert(terminal_id.clone());
+            self.follow_background_task_output(terminal_id, output, reported_exit, cx);
+        }
+        Ok(())
+    }
+
+    /// Polls a background task's output file and appends new bytes to the display terminal.
+    /// Finishes the terminal when Claude Code writes its `[exited with code N]` or `[killed]`
+    /// line, or with the originally reported exit if the file is missing or the follow times out.
+    fn follow_background_task_output(
+        &mut self,
+        terminal_id: acp_v2::TerminalId,
+        output: BackgroundTaskOutput,
+        reported_exit: acp_v2::TerminalExitStatus,
+        cx: &mut Context<Self>,
+    ) {
+        const POLL_INTERVAL: Duration = Duration::from_millis(250);
+        const MAX_FOLLOW: Duration = Duration::from_secs(6 * 60 * 60);
+        const MAX_READ: u64 = 4 * 1024 * 1024;
+        const TAIL_LEN: usize = 256;
+
+        cx.spawn(async move |this, cx| {
+            let started = Instant::now();
+            let mut offset = 0u64;
+            let mut tail: Vec<u8> = Vec::new();
+            let mut needs_separator = output.needs_separator;
+            let exit_status = loop {
+                if this.upgrade().is_none() {
+                    return;
+                }
+                let path = output.path.clone();
+                let read = cx
+                    .background_spawn(async move {
+                        use std::io::{Read as _, Seek as _, SeekFrom};
+                        let mut file = std::fs::File::open(&path)?;
+                        file.seek(SeekFrom::Start(offset))?;
+                        let mut bytes = Vec::new();
+                        file.take(MAX_READ).read_to_end(&mut bytes)?;
+                        anyhow::Ok(bytes)
+                    })
+                    .await;
+                let Ok(bytes) = read else {
+                    break reported_exit;
+                };
+                if !bytes.is_empty() {
+                    offset += bytes.len() as u64;
+                    tail.extend_from_slice(&bytes);
+                    if tail.len() > TAIL_LEN {
+                        tail.drain(..tail.len() - TAIL_LEN);
+                    }
+                    let mut chunk = Vec::with_capacity(bytes.len() + 1);
+                    if mem::take(&mut needs_separator) {
+                        chunk.push(b'\n');
+                    }
+                    chunk.extend_from_slice(&bytes);
+                    let appended = this.update(cx, |thread, cx| {
+                        thread.append_display_terminal_output(terminal_id.clone(), &chunk, cx)
+                    });
+                    if !matches!(appended, Ok(Ok(()))) {
+                        return;
+                    }
+                }
+                if let Some(status) = background_task_end_marker(&tail) {
+                    break status;
+                }
+                if started.elapsed() > MAX_FOLLOW {
+                    break reported_exit;
+                }
+                cx.background_executor().timer(POLL_INTERVAL).await;
+            };
+            this.update(cx, |thread, cx| {
+                thread
+                    .upsert_display_terminal(
+                        terminal_id,
+                        DisplayTerminalPatch {
+                            exit_status: MaybeUndefined::Value(exit_status),
+                            ..Default::default()
+                        },
+                        cx,
+                    )
+                    .log_err();
+            })
+            .ok();
+        })
+        .detach();
     }
 
     pub fn append_display_terminal_output(
@@ -8816,6 +8928,54 @@ impl AcpThread {
             }
         }
     }
+}
+
+/// Local patch: where a backgrounded Claude Code Bash command writes its output.
+struct BackgroundTaskOutput {
+    path: PathBuf,
+    /// The reported output does not end with a newline, so the followed output needs one.
+    needs_separator: bool,
+}
+
+impl BackgroundTaskOutput {
+    const PATH_PREFIX: &str = "Output is being written to: ";
+
+    /// Matches Claude Code's "Command running in background with ID: …. Output is being
+    /// written to: …/tasks/<id>.output" result. Only `.output` files under a `tasks` folder.
+    fn parse(data: &[u8]) -> Option<Self> {
+        let text = std::str::from_utf8(data).ok()?;
+        if !text.contains("running in background") {
+            return None;
+        }
+        let start = text.find(Self::PATH_PREFIX)? + Self::PATH_PREFIX.len();
+        let path = text[start..].split_whitespace().next()?.trim_end_matches('.');
+        let path = PathBuf::from(path);
+        let is_task_output = path.is_absolute()
+            && path.extension().is_some_and(|extension| extension == "output")
+            && path
+                .parent()
+                .and_then(|parent| parent.file_name())
+                .is_some_and(|name| name == "tasks");
+        is_task_output.then(|| Self {
+            path,
+            needs_separator: !text.ends_with('\n'),
+        })
+    }
+}
+
+/// Claude Code ends a background task's output file with `[exited with code N]` or `[killed]`.
+fn background_task_end_marker(tail: &[u8]) -> Option<acp_v2::TerminalExitStatus> {
+    let tail = String::from_utf8_lossy(tail);
+    let last_line = tail.trim_end().lines().last()?.trim();
+    if last_line == "[killed]" {
+        return Some(acp_v2::TerminalExitStatus::new().signal(Some("killed".to_string())));
+    }
+    let code = last_line
+        .strip_prefix("[exited with code ")?
+        .strip_suffix(']')?
+        .parse::<i64>()
+        .ok()?;
+    Some(acp_v2::TerminalExitStatus::new().exit_code(Some(code)))
 }
 
 fn markdown_for_raw_output(
