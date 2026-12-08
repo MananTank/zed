@@ -6,7 +6,7 @@ use crate::{
     thread_metadata_store::{ThreadId, ThreadMetadataStore},
 };
 use agent_client_protocol::v2::schema as acp_v2;
-use std::{cell::RefCell, path::Path};
+use std::{cell::RefCell, ops::Range, path::Path};
 
 use acp_thread::{
     Elicitation, ElicitationEntryId, ElicitationStatus, ForegroundActivity, OutputTokensUpdate,
@@ -31,11 +31,13 @@ use crate::ui::{
     TerminalToolHeader, fast_mode_button, thinking_effort_trigger,
 };
 use crate::unicode_confusables;
+use crate::{
+    entry_view_state::reindex_after_removal,
+    user_message_content::{UserMessageContent, UserMessageContentLineSegment},
+};
 
 use db::kvp::KeyValueStore;
-use gpui::List;
-use gpui::Stateful;
-use gpui::TaskExt;
+use gpui::{AvailableSpace, Bounds, List, ListOffset, Rems, Stateful, TaskExt};
 use heapless::Vec as ArrayVec;
 use itertools::Itertools;
 use language_model::{
@@ -45,16 +47,21 @@ use language_model::{
 use notifications::status_toast::StatusToast;
 use project::ResolvedPath;
 use settings::update_settings_file_with_completion;
+use theme_settings::ThemeSettings;
 use ui::{
     ButtonLike, CalloutBorderPosition, Checkbox, Indicator, SpinnerLabel, SpinnerVariant,
-    SplitButton, SplitButtonStyle, Tab, ToggleState,
+    SplitButton, SplitButtonStyle, Tab, ToggleState, utils::WithRemSize,
 };
 use url::Url;
 use util::markdown::source_position_from_fragment;
+use util::paths::PathStyle;
 use workspace::{OpenOptions, SERIALIZATION_THROTTLE_TIME};
 
 use super::elicitation::{
     ElicitationCard, ElicitationCardHandlers, ElicitationFormState, should_render_elicitation,
+};
+use super::sticky_user_message_preview::{
+    StickyUserMessageSearchHighlights, render_sticky_user_message_preview,
 };
 use super::subagent_card::{
     AcpSubagentCard, SubagentCardId, SubagentCardState, SubagentStatus, acp_subagent_card,
@@ -76,6 +83,7 @@ pub(super) fn subagent_label(thread: &AcpThread) -> SharedString {
 pub(crate) const UNSETTLED_SUBMISSION_REVEAL_DELAY: Duration = Duration::from_secs(1);
 
 const DATA_RETENTION_LEARN_MORE_URL: &str = "https://support.claude.com/en/articles/15425996-data-retention-practices-for-mythos-class-models";
+const USER_MESSAGE_ROW_BOTTOM_PADDING: Rems = rems(0.75);
 
 pub(super) struct ThreadRecovery {
     pub session_id: acp_v2::SessionId,
@@ -135,6 +143,22 @@ impl ThreadRecovery {
 struct ThreadFeedbackState {
     feedback: Option<ThreadFeedback>,
     comments_editor: Option<Entity<Editor>>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct StickyUserMessageState {
+    pub(crate) message_index: usize,
+    message_segments: Vec<UserMessageContentLineSegment>,
+    search_highlights: Option<StickyUserMessageSearchHighlights>,
+    pub(crate) has_more_message_content: bool,
+    pub(crate) top_offset: Pixels,
+}
+
+#[cfg(test)]
+impl StickyUserMessageState {
+    pub(crate) fn has_search_highlights(&self) -> bool {
+        self.search_highlights.is_some()
+    }
 }
 
 impl ThreadFeedbackState {
@@ -773,6 +797,7 @@ pub struct ThreadView {
     pub editor_expanded: bool,
     pub should_be_following: bool,
     pub editing_message: Option<usize>,
+    editing_message_was_edited: bool,
     pub message_queue: MessageQueue,
     pub turn_fields: TurnFields,
     pub discarded_partial_edits: HashSet<acp_v2::ToolCallId>,
@@ -1322,6 +1347,7 @@ impl ThreadView {
             editor_expanded: false,
             should_be_following: false,
             editing_message: None,
+            editing_message_was_edited: false,
             message_queue: MessageQueue::default(),
             turn_fields: TurnFields::default(),
             discarded_partial_edits: HashSet::default(),
@@ -1586,6 +1612,111 @@ impl ThreadView {
         }
     }
 
+    fn finish_editing_message(&mut self) -> Option<usize> {
+        self.editing_message_was_edited = false;
+        self.editing_message.take()
+    }
+
+    #[cfg(test)]
+    pub(super) fn editing_message_was_edited(&self) -> bool {
+        self.editing_message_was_edited
+    }
+
+    fn canonical_user_message_content(
+        &self,
+        entry_index: usize,
+        cx: &App,
+    ) -> Option<UserMessageContent> {
+        UserMessageContent::for_thread_entry(&self.thread, entry_index, cx)
+    }
+
+    fn handle_user_message_blur(
+        &mut self,
+        entry_index: usize,
+        event_editor: &Entity<MessageEditor>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.editing_message != Some(entry_index) {
+            return;
+        }
+
+        let Some((entry_editor, canonical_text)) = self
+            .entry_view_state
+            .read(cx)
+            .entry(entry_index)
+            .and_then(|entry| {
+                Some((
+                    entry.message_editor()?.clone(),
+                    entry.user_message_canonical_text()?.clone(),
+                ))
+            })
+        else {
+            self.finish_editing_message();
+            cx.notify();
+            return;
+        };
+        if entry_editor.entity_id() != event_editor.entity_id() {
+            return;
+        }
+        if event_editor.read(cx).text(cx).as_str() != canonical_text.as_ref() {
+            return;
+        }
+
+        let restored = self.editing_message_was_edited;
+        if restored {
+            let Some(canonical_content) = self.canonical_user_message_content(entry_index, cx)
+            else {
+                self.finish_editing_message();
+                cx.notify();
+                return;
+            };
+            event_editor.update(cx, |editor, cx| {
+                editor.set_message_content(canonical_content, window, cx);
+            });
+        }
+
+        self.finish_editing_message();
+        if restored {
+            self.refresh_thread_search(false, window, cx);
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn remove_entries(
+        &mut self,
+        range: Range<usize>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let edited_editor_was_focused = self
+            .editing_message
+            .and_then(|entry_index| {
+                self.entry_view_state
+                    .read(cx)
+                    .entry(entry_index)
+                    .and_then(|entry| entry.message_editor())
+            })
+            .is_some_and(|editor| editor.focus_handle(cx).is_focused(window));
+        let previous_editing_message = self.editing_message;
+
+        self.entry_view_state
+            .update(cx, |view_state, _cx| view_state.remove(range.clone()));
+        self.list_state.splice(range.clone(), 0);
+        self.editing_message = self
+            .editing_message
+            .and_then(|entry_index| reindex_after_removal(entry_index, &range));
+
+        if previous_editing_message.is_some() && self.editing_message.is_none() {
+            self.editing_message_was_edited = false;
+            if edited_editor_was_focused {
+                self.message_editor.focus_handle(cx).focus(window, cx);
+            }
+            cx.notify();
+        }
+        self.sync_editor_mode(cx);
+    }
+
     pub fn has_queued_messages(&self) -> bool {
         !self.message_queue.is_empty()
     }
@@ -1632,20 +1763,15 @@ impl ThreadView {
             }
             ViewEvent::MessageEditorEvent(_editor, MessageEditorEvent::Focus) => {
                 if self.can_edit_user_message(event.entry_index, cx) {
-                    self.editing_message = Some(event.entry_index);
+                    if self.editing_message != Some(event.entry_index) {
+                        self.editing_message = Some(event.entry_index);
+                        self.editing_message_was_edited = false;
+                    }
                     cx.notify();
                 }
             }
             ViewEvent::MessageEditorEvent(editor, MessageEditorEvent::LostFocus) => {
-                if let Some(AgentThreadEntry::UserMessage(user_message)) =
-                    self.thread.read(cx).entries().get(event.entry_index)
-                    && self.can_edit_user_message(event.entry_index, cx)
-                {
-                    if editor.read(cx).text(cx).as_str() == user_message.content.to_markdown(cx) {
-                        self.editing_message = None;
-                        cx.notify();
-                    }
-                }
+                self.handle_user_message_blur(event.entry_index, editor, window, cx);
             }
             ViewEvent::MessageEditorEvent(_editor, MessageEditorEvent::SendImmediately) => {}
             ViewEvent::MessageEditorEvent(editor, MessageEditorEvent::Send) => {
@@ -1659,7 +1785,34 @@ impl ThreadView {
             ViewEvent::MessageEditorEvent(_editor, MessageEditorEvent::SlashAutocompleteOpened) => {
             }
             ViewEvent::MessageEditorEvent(_editor, MessageEditorEvent::LocalCommandInvoked(_)) => {}
-            ViewEvent::MessageEditorEvent(_editor, MessageEditorEvent::Edited) => {}
+            ViewEvent::MessageEditorEvent(editor, MessageEditorEvent::Edited) => {
+                if self.editing_message == Some(event.entry_index)
+                    && !self.editing_message_was_edited
+                {
+                    let editor_text_differs = self
+                        .entry_view_state
+                        .read(cx)
+                        .entry(event.entry_index)
+                        .and_then(|entry| entry.user_message_canonical_text())
+                        .is_none_or(|canonical_text| {
+                            editor.read(cx).text(cx).as_str() != canonical_text.as_ref()
+                        });
+                    let editor_projection_differs = !editor_text_differs
+                        && self
+                            .canonical_user_message_content(event.entry_index, cx)
+                            .is_none_or(|canonical_content| {
+                                let path_style =
+                                    self.thread.read(cx).project().read(cx).path_style(cx);
+                                let editor_content = UserMessageContent::from_blocks(
+                                    editor.read(cx).draft_content_blocks_snapshot(cx),
+                                    path_style,
+                                );
+                                !editor_content.has_same_projection(&canonical_content)
+                            });
+                    self.editing_message_was_edited =
+                        editor_text_differs || editor_projection_differs;
+                }
+            }
             ViewEvent::MessageEditorEvent(_editor, MessageEditorEvent::InputAttempted { .. }) => {}
             ViewEvent::OpenDiffLocation {
                 path,
@@ -2329,7 +2482,7 @@ impl ThreadView {
         let contents = self.resolve_message_contents(&message_editor, cx);
         self.thread_error.take();
         self.thread_feedback.clear();
-        self.editing_message.take();
+        self.finish_editing_message();
 
         cx.spawn_in(window, async move |this, cx| {
             let (mut content, tracked_buffers) = contents.await?;
@@ -2384,7 +2537,7 @@ impl ThreadView {
 
         self.thread_error.take();
         self.thread_feedback.clear();
-        self.editing_message.take();
+        self.finish_editing_message();
         // Sending a message is active engagement: un-freeze the queue if it
         // was paused by a manual stop.
         self.message_queue.resume();
@@ -3421,30 +3574,28 @@ impl ThreadView {
     }
 
     pub fn cancel_editing(&mut self, _: &ClickEvent, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(index) = self.editing_message.take()
-            && let Some(editor) = &self
+        let was_edited = self.editing_message_was_edited;
+        let mut restored = false;
+        if let Some(index) = self.finish_editing_message()
+            && let Some(editor) = self
                 .entry_view_state
                 .read(cx)
                 .entry(index)
-                .and_then(|e| e.message_editor())
+                .and_then(|entry| entry.message_editor())
                 .cloned()
+            && let Some(content) = self.canonical_user_message_content(index, cx)
         {
-            editor.update(cx, |editor, cx| {
-                if let Some(user_message) = self
-                    .thread
-                    .read(cx)
-                    .entries()
-                    .get(index)
-                    .and_then(|e| e.user_message())
-                {
-                    editor.set_source_message(
-                        user_message.content.source_blocks().to_vec(),
-                        window,
-                        cx,
-                    );
-                }
-            })
-        };
+            let editor_text_differs = editor.read(cx).text(cx).as_str() != content.text().as_ref();
+            if editor_text_differs || was_edited {
+                editor.update(cx, |editor, cx| {
+                    editor.set_message_content(content, window, cx);
+                });
+                restored = true;
+            }
+        }
+        if restored {
+            self.refresh_thread_search(false, window, cx);
+        }
         self.message_editor.focus_handle(cx).focus(window, cx);
         cx.notify();
     }
@@ -5298,7 +5449,7 @@ impl ThreadView {
                                                             state.collapse_compaction(entry_ix);
                                                         },
                                                     );
-                                                    this.refresh_thread_search(window, cx);
+                                                    this.refresh_thread_search(true, window, cx);
                                                     cx.notify();
                                                 },
                                             ),
@@ -5334,7 +5485,7 @@ impl ThreadView {
             state.toggle_compaction_expansion(entry_ix);
         });
         self.list_state.remeasure_items(entry_ix..entry_ix + 1);
-        self.refresh_thread_search(window, cx);
+        self.refresh_thread_search(true, window, cx);
         cx.notify();
     }
 
@@ -7686,7 +7837,7 @@ impl ThreadView {
                             this.pt_2()
                         }
                     })
-                    .pb_3()
+                    .pb(USER_MESSAGE_ROW_BOTTOM_PADDING)
                     .px_2()
                     .gap_1p5()
                     .w_full()
@@ -8455,7 +8606,10 @@ impl ThreadView {
             )
             .when_some(feedback_buttons, |this, buttons| this.child(buttons))
             .when_some(copy_response_button, |this, button| this.child(button))
-            .child(scroll_to_recent_user_prompt)
+            .children(
+                (!AgentSettings::get_global(cx).sticky_user_messages)
+                    .then_some(scroll_to_recent_user_prompt),
+            )
             .when_some(scroll_to_top, |this, button| this.child(button))
             .into_any_element()
     }
@@ -8676,12 +8830,23 @@ impl ThreadView {
         }
     }
 
-    fn refresh_thread_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    fn refresh_thread_search(
+        &mut self,
+        scroll_to_new_match: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if !self.thread_search_visible {
             return;
         }
         if let Some(bar) = self.thread_search_bar.clone() {
-            bar.update(cx, |bar, cx| bar.update_matches(window, cx));
+            bar.update(cx, |bar, cx| {
+                if scroll_to_new_match {
+                    bar.update_matches(window, cx);
+                } else {
+                    bar.update_matches_without_scrolling(window, cx);
+                }
+            });
         }
     }
 
@@ -8753,6 +8918,8 @@ impl ThreadView {
                     }
                 },
             ));
+            self._subscriptions
+                .push(cx.observe(&search_bar, |_, _, cx| cx.notify()));
             self.thread_search_bar = Some(search_bar.clone());
             search_bar
         };
@@ -8955,7 +9122,7 @@ impl ThreadView {
         self.entry_view_state.update(cx, |state, cx| {
             state.toggle_thinking_block_expansion(key, cx);
         });
-        self.refresh_thread_search(window, cx);
+        self.refresh_thread_search(true, window, cx);
         cx.notify();
     }
 
@@ -9660,7 +9827,7 @@ impl ThreadView {
                     state.toggle_tool_call_expansion(&id);
                 });
                 this.materialize_tool_call_views(entry_ix, window, cx);
-                this.refresh_thread_search(window, cx);
+                this.refresh_thread_search(true, window, cx);
                 cx.notify();
             }
         }))
@@ -10177,7 +10344,7 @@ impl ThreadView {
                                                 this.entry_view_state.update(cx, |state, _cx| {
                                                     state.collapse_tool_call(&tool_call_id);
                                                 });
-                                                this.refresh_thread_search(window, cx);
+                                                this.refresh_thread_search(true, window, cx);
                                                 cx.notify();
                                             }
                                         })),
@@ -10284,7 +10451,7 @@ impl ThreadView {
                                                                     },
                                                                 );
                                                                 this.materialize_tool_call_views(entry_ix, window, cx);
-                                                                this.refresh_thread_search(window, cx);
+                                                                this.refresh_thread_search(true, window, cx);
                                                                 cx.notify();
                                                             }
                                                         })),
@@ -11595,6 +11762,253 @@ impl ThreadView {
             }))
     }
 
+    const STICKY_HEADER_OUTER_PADDING: Rems = rems(0.5);
+    const STICKY_HEADER_INNER_PADDING: Rems = rems(0.75);
+    const STICKY_HEADER_GAP: Rems = rems(0.75);
+
+    fn sticky_user_message_header_height() -> Rems {
+        rems_from_px(36.0_f32)
+    }
+
+    /// `swap_threshold` is the maximum distance from `viewport_top` to the bottom of the top user
+    /// message row at which that row is considered collapsed and is replaced by its sticky
+    /// counterpart.
+    fn sticky_user_message_candidate_index(
+        entry_count: usize,
+        list_item_count: usize,
+        mut is_user_message: impl FnMut(usize) -> bool,
+        top_item_index: usize,
+        top_user_bounds: Option<Bounds<Pixels>>,
+        viewport_top: Pixels,
+        swap_threshold: Pixels,
+    ) -> Option<usize> {
+        if top_item_index >= list_item_count {
+            return None;
+        }
+
+        if top_user_bounds.is_some_and(|bounds| {
+            bounds.top() < viewport_top
+                && (bounds.bottom() - viewport_top).max(px(0.0)) <= swap_threshold
+        }) {
+            Some(top_item_index)
+        } else {
+            let search_end = top_item_index.min(entry_count);
+            (0..search_end).rev().find(|&index| is_user_message(index))
+        }
+    }
+
+    fn sticky_user_message_push_progress(
+        next_visible_user_top: Option<Pixels>,
+        viewport_top: Pixels,
+        sticky_header_height: Pixels,
+    ) -> f32 {
+        let Some(next_top) = next_visible_user_top else {
+            return 1.0;
+        };
+
+        let sticky_bottom = viewport_top + sticky_header_height;
+        if next_top >= sticky_bottom {
+            1.0
+        } else if next_top <= viewport_top {
+            0.0
+        } else {
+            ((next_top - viewport_top) / sticky_header_height).clamp(0.0, 1.0)
+        }
+    }
+
+    fn sticky_user_message_top_offset(push_progress: f32, sticky_header_height: Pixels) -> Pixels {
+        -sticky_header_height * (1.0 - push_progress)
+    }
+
+    pub(crate) fn sticky_user_message_state(&self, cx: &App) -> Option<StickyUserMessageState> {
+        if !AgentSettings::get_global(cx).sticky_user_messages {
+            return None;
+        }
+
+        let entries = self.thread.read(cx).entries();
+        if entries.is_empty() {
+            return None;
+        }
+
+        let top_item_index = self.list_state.logical_scroll_top().item_ix;
+        let viewport_top = self.list_state.viewport_bounds().top();
+        let agent_ui_font_size = ThemeSettings::get_global(cx).agent_ui_font_size(cx);
+        let sticky_header_height =
+            Self::sticky_user_message_header_height().to_pixels(agent_ui_font_size);
+        let swap_threshold =
+            sticky_header_height + USER_MESSAGE_ROW_BOTTOM_PADDING.to_pixels(agent_ui_font_size);
+        let top_user_bounds = entries
+            .get(top_item_index)
+            .filter(|entry| matches!(entry, AgentThreadEntry::UserMessage(_)))
+            .and_then(|_| self.list_state.bounds_for_item(top_item_index));
+
+        let message_index = Self::sticky_user_message_candidate_index(
+            entries.len(),
+            self.list_state.item_count(),
+            |index| matches!(entries.get(index), Some(AgentThreadEntry::UserMessage(_))),
+            top_item_index,
+            top_user_bounds,
+            viewport_top,
+            swap_threshold,
+        )?;
+
+        let next_visible_user_index = ((message_index + 1).max(top_item_index).min(entries.len())
+            ..entries.len())
+            .find(|&index| matches!(entries.get(index), Some(AgentThreadEntry::UserMessage(_))));
+
+        let next_visible_user_top = next_visible_user_index
+            .and_then(|index| self.list_state.bounds_for_item(index))
+            .map(|bounds| bounds.top());
+        let push_progress = Self::sticky_user_message_push_progress(
+            next_visible_user_top,
+            viewport_top,
+            sticky_header_height,
+        );
+
+        // A push progress of 0 means the next visible user message has reached the viewport top.
+        // Hide the sticky here so it does not overlap a user message that is itself fully visible —
+        // this is what produces the hard-swap behavior when transitioning from a partially-visible
+        // user message to its sticky replacement.
+        if push_progress <= 0.0 {
+            return None;
+        }
+
+        let (line, search_highlights) = {
+            let entry_view_state = self.entry_view_state.read(cx);
+            let entry = entry_view_state.entry(message_index)?;
+            let line = entry.user_message_content_line()?.clone();
+            let show_active_match =
+                self.editing_message != Some(message_index) || !self.editing_message_was_edited;
+            let search_highlights = if self.thread_search_visible {
+                self.thread_search_bar.as_ref().and_then(|bar| {
+                    bar.read(cx).sticky_user_message_search_highlights(
+                        message_index,
+                        &line,
+                        show_active_match,
+                    )
+                })
+            } else {
+                None
+            };
+            (line, search_highlights)
+        };
+
+        Some(StickyUserMessageState {
+            message_index,
+            message_segments: line.segments,
+            search_highlights,
+            has_more_message_content: line.has_more_content,
+            top_offset: Self::sticky_user_message_top_offset(push_progress, sticky_header_height),
+        })
+    }
+
+    fn render_sticky_user_message(
+        &self,
+        state: StickyUserMessageState,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let max_content_width = AgentSettings::get_global(cx).max_content_width;
+        let agent_ui_font_size = ThemeSettings::get_global(cx).agent_ui_font_size(cx);
+        let StickyUserMessageState {
+            message_index,
+            message_segments,
+            search_highlights,
+            has_more_message_content,
+            top_offset,
+        } = state;
+
+        let render_jump_action = || {
+            h_flex()
+                .gap_1()
+                .items_center()
+                .flex_shrink_0()
+                .child(
+                    Label::new("Jump to Message")
+                        .size(LabelSize::Small)
+                        .color(Color::Muted),
+                )
+                .child(
+                    Icon::new(IconName::ForwardArrowUp)
+                        .size(IconSize::Small)
+                        .color(Color::Muted),
+                )
+                .into_any_element()
+        };
+
+        let mut jump_action_for_measure = render_jump_action();
+        let jump_action_width = window.with_rem_size(Some(agent_ui_font_size), |window| {
+            jump_action_for_measure
+                .layout_as_root(AvailableSpace::min_size(), window, cx)
+                .width
+        });
+        let reserved_width = jump_action_width
+            + Self::STICKY_HEADER_OUTER_PADDING.to_pixels(agent_ui_font_size) * 2.0
+            + Self::STICKY_HEADER_INNER_PADDING.to_pixels(agent_ui_font_size) * 2.0
+            + Self::STICKY_HEADER_GAP.to_pixels(agent_ui_font_size);
+        let header_width = max_content_width
+            .map(|max_width| max_width.min(self.list_state.viewport_bounds().size.width))
+            .unwrap_or_else(|| self.list_state.viewport_bounds().size.width);
+        let available_preview_width = (header_width - reserved_width - px(2.0)).max(px(0.0));
+        let rendered_preview = render_sticky_user_message_preview(
+            message_segments,
+            search_highlights,
+            has_more_message_content,
+            available_preview_width,
+            agent_ui_font_size,
+            window,
+            cx,
+        );
+
+        div()
+            .absolute()
+            .top(top_offset)
+            .left_0()
+            .right_0()
+            .child(
+                WithRemSize::new(agent_ui_font_size).w_full().child(
+                    h_flex().w_full().justify_center().child(
+                        h_flex()
+                            .id("sticky-user-request-header")
+                            .cursor_pointer()
+                            .w_full()
+                            .when_some(max_content_width, |this, max_w| this.max_w(max_w))
+                            .px(Self::STICKY_HEADER_OUTER_PADDING)
+                            .h(Self::sticky_user_message_header_height())
+                            .child(
+                                h_flex()
+                                    .w_full()
+                                    .h_full()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap(Self::STICKY_HEADER_GAP)
+                                    .px(Self::STICKY_HEADER_INNER_PADDING)
+                                    .rounded_b_md()
+                                    .bg(cx.theme().colors().editor_background)
+                                    .border_1()
+                                    .border_t_0()
+                                    .border_color(cx.theme().colors().border)
+                                    .hover(|style| {
+                                        style.border_color(
+                                            cx.theme().colors().border_focused.opacity(0.8),
+                                        )
+                                    })
+                                    .child(rendered_preview)
+                                    .child(render_jump_action()),
+                            )
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.list_state.scroll_to(ListOffset {
+                                    item_ix: message_index,
+                                    offset_in_item: px(0.0),
+                                });
+                                cx.notify();
+                            })),
+                    ),
+                ),
+            )
+            .into_any_element()
+    }
+
     fn render_diff_loading(&self, cx: &Context<Self>) -> AnyElement {
         let bar = |n: u64, width_class: &str| {
             let bg_color = cx.theme().colors().element_active;
@@ -12663,7 +13077,7 @@ impl ThreadView {
                                             let expanded =
                                                 this.toggle_subagent_card_expansion(&card_id, cx);
                                             this.materialize_tool_call_views(entry_ix, window, cx);
-                                            this.refresh_thread_search(window, cx);
+                                            this.refresh_thread_search(true, window, cx);
                                             telemetry::event!("Subagent Toggled", expanded);
                                             cx.notify();
                                         }
@@ -14146,6 +14560,9 @@ impl Render for ThreadView {
 
         let has_messages = self.has_visible_conversation(cx);
         let list_state = self.list_state.clone();
+        let sticky_user_message = self
+            .sticky_user_message_state(cx)
+            .map(|state| self.render_sticky_user_message(state, window, cx));
 
         let conversation = v_flex()
             .when(self.resumed_without_history, |this| {
@@ -14155,8 +14572,17 @@ impl Render for ThreadView {
                 if has_messages {
                     this.flex_1()
                         .size_full()
-                        .child(self.render_entries(cx))
-                        .vertical_scrollbar_for(&list_state, window, cx)
+                        .child(
+                            v_flex()
+                                .relative()
+                                .flex_1()
+                                .overflow_hidden()
+                                .child(self.render_entries(cx).size_full())
+                                .when_some(sticky_user_message, |this, sticky_header| {
+                                    this.child(sticky_header)
+                                })
+                                .vertical_scrollbar_for(&list_state, window, cx),
+                        )
                         .into_any()
                 } else {
                     this.into_any()
@@ -16227,4 +16653,104 @@ pub(crate) fn reset_fast_mode_warnings(cx: &mut App) {
             .log_err();
     })
     .detach();
+}
+
+#[cfg(test)]
+mod sticky_user_message_tests {
+    use super::*;
+    use gpui::point;
+
+    #[test]
+    fn sticky_user_message_stays_hidden_while_top_message_is_still_fully_visible() {
+        let viewport_top = px(100.0);
+        let top_user_bounds = Some(Bounds::from_corners(
+            point(px(0.0), viewport_top),
+            point(px(400.0), viewport_top + px(24.0)),
+        ));
+
+        let candidate = ThreadView::sticky_user_message_candidate_index(
+            4,
+            4,
+            |index| matches!(index, 0 | 2),
+            2,
+            top_user_bounds,
+            viewport_top,
+            px(48.0),
+        );
+
+        assert_eq!(candidate, Some(0));
+    }
+
+    #[test]
+    fn sticky_user_message_replaces_top_message_once_only_header_height_remains() {
+        let viewport_top = px(100.0);
+        let top_user_bounds = Some(Bounds::from_corners(
+            point(px(0.0), viewport_top - px(8.0)),
+            point(px(400.0), viewport_top + px(28.0)),
+        ));
+
+        let candidate = ThreadView::sticky_user_message_candidate_index(
+            4,
+            4,
+            |index| matches!(index, 0 | 2),
+            2,
+            top_user_bounds,
+            viewport_top,
+            px(48.0),
+        );
+
+        assert_eq!(candidate, Some(2));
+    }
+
+    #[test]
+    fn sticky_user_message_is_pushed_out_when_next_message_enters_sticky_zone() {
+        let viewport_top = px(100.0);
+
+        let candidate = ThreadView::sticky_user_message_candidate_index(
+            4,
+            4,
+            |index| matches!(index, 0 | 2),
+            1,
+            None,
+            viewport_top,
+            px(48.0),
+        );
+
+        assert_eq!(candidate, Some(0));
+        let sticky_header_height = px(36.0);
+        let push_progress = ThreadView::sticky_user_message_push_progress(
+            Some(viewport_top + px(20.0)),
+            viewport_top,
+            sticky_header_height,
+        );
+        assert!(push_progress > 0.0 && push_progress < 1.0);
+        assert_eq!(
+            ThreadView::sticky_user_message_top_offset(push_progress, sticky_header_height),
+            -sticky_header_height * (1.0 - push_progress)
+        );
+    }
+    #[test]
+    fn sticky_user_message_stays_hidden_at_end_scroll_sentinel() {
+        let trailing_item_candidate = ThreadView::sticky_user_message_candidate_index(
+            4,
+            5,
+            |index| matches!(index, 0 | 2),
+            4,
+            None,
+            px(100.0),
+            px(48.0),
+        );
+        let end_sentinel_candidate = ThreadView::sticky_user_message_candidate_index(
+            4,
+            5,
+            |index| matches!(index, 0 | 2),
+            5,
+            None,
+            px(100.0),
+            px(48.0),
+        );
+
+        assert_eq!(trailing_item_candidate, Some(2));
+        assert_eq!(end_sentinel_candidate, None);
+    }
 }
