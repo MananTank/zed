@@ -24,6 +24,11 @@ pub struct AcpBetaFeatureFlag;
 impl FeatureFlag for AcpBetaFeatureFlag {
     const NAME: &'static str = "acp-beta";
     type Value = PresenceFlag;
+
+    // Local patch: turn on ACP beta (subagent cards) for this build.
+    fn enabled_for_all() -> bool {
+        true
+    }
 }
 register_feature_flag!(AcpBetaFeatureFlag);
 
