@@ -15,12 +15,7 @@ A personal build of [Zed](https://github.com/zed-industries/zed) with my own cha
 
 ## Changes in this fork
 
-Keep this list current. Every PR into `custom` updates it.
-
-- **Sticky user messages.** The agent panel keeps the current user message pinned at the top while you scroll a thread. Squash of [ronharel02/zed:agent-sticky-user-message](https://github.com/zed-industries/zed/pull/57517) (closed upstream; demand tracked in discussion #54490). Turn on with `"agent": { "sticky_user_messages": true }`.
-- **Sticky header polish.** Opaque header background (`panel_overlay_background`, because themes with a transparent editor background showed text through it) and text sized to `agent_buffer_font_size`.
-- **Background Bash output.** When Claude Code runs a Bash command in the background, its terminal card streams the output file and finishes on `[exited with code N]` or `[killed]`. Code is in `crates/acp_thread/src/acp_thread.rs`. ACP v2 path only, so it needs acp-beta.
-- **acp-beta always on.** `AcpBetaFeatureFlag::enabled_for_all()` returns `true` in `crates/feature_flags/src/flags.rs`, so Claude subagents show as cards. The `feature_flags` setting does not work in release builds, so this has to be a code change.
+See [FORK_CHANGES.md](FORK_CHANGES.md). To see the commits: `git log --oneline v1.31.0..custom` (use the current base tag).
 
 ## Make a change
 
@@ -28,7 +23,7 @@ Keep this list current. Every PR into `custom` updates it.
 2. `git switch -c <feature-name>`
 3. Commit, push, and open a PR into `custom`. `gh repo set-default` points at this fork, so `gh pr create` targets it.
 4. Squash-merge, so each feature is one commit on `custom`.
-5. Update the list above in the same PR.
+5. Update [FORK_CHANGES.md](FORK_CHANGES.md) in the same PR.
 
 ## Update to a new Zed release
 
