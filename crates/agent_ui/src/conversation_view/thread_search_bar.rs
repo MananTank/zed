@@ -305,7 +305,6 @@ impl ThreadSearchBar {
             return None;
         }
         let query = self.search_query.as_ref()?;
-        let line_range = line.source_range()?;
         let active_source_range = if show_active_match {
             self.active_match.and_then(|active_match_index| {
                 let active_match = self.matches.get(active_match_index)?;
@@ -315,11 +314,9 @@ impl ThreadSearchBar {
             None
         };
         sticky_user_message_search_highlights(
-            &line.segments,
             query
                 .search_str(line.message_text())
                 .into_iter()
-                .filter(|range| range.start >= line_range.start && range.end <= line_range.end)
                 .map(|range| {
                     let is_active = active_source_range == Some(&range);
                     (range, is_active)

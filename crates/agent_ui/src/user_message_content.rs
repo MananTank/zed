@@ -35,6 +35,7 @@ pub(crate) struct UserMessageContentLineSegment {
     pub(crate) source_range: Option<Range<usize>>,
 }
 
+#[cfg(test)]
 impl UserMessageContentLineSegment {
     pub(crate) fn display_text(&self) -> &str {
         match &self.content {
@@ -55,10 +56,6 @@ pub(crate) struct UserMessageContentLine {
 impl UserMessageContentLine {
     pub(crate) fn message_text(&self) -> &Arc<str> {
         &self.message_text
-    }
-
-    pub(crate) fn source_range(&self) -> Option<&Range<usize>> {
-        self.source_range.as_ref()
     }
 }
 
