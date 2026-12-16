@@ -1,4 +1,5 @@
 mod branch_mode;
+mod discard_unstaged;
 
 use git_ui_core::askpass_modal::AskPassModal;
 pub(crate) use git_ui_core::notifications::{open_output, show_error_toast};
@@ -48,9 +49,10 @@ use git::{
     status::FileStatus,
 };
 use git::{
-    ExpandCommitEditor, GitHostingProviderRegistry, GitRemote, RestoreTrackedFiles, StageAll,
-    StashAll, StashApply, StashPop, StashStaged, StashTracked, ToggleCommitEditor,
-    ToggleFillCommitEditor, TrashUntrackedFiles, UnstageAll, ViewFile, parse_git_remote_url,
+    DiscardAllUnstagedChanges, ExpandCommitEditor, GitHostingProviderRegistry, GitRemote,
+    RestoreTrackedFiles, StageAll, StashAll, StashApply, StashPop, StashStaged, StashTracked,
+    ToggleCommitEditor, ToggleFillCommitEditor, TrashUntrackedFiles, UnstageAll, ViewFile,
+    parse_git_remote_url,
 };
 use gpui::{
     AbsoluteLength, Action, Anchor, AnyElement, AsyncApp, AsyncWindowContext, ClickEvent,
@@ -354,6 +356,7 @@ fn git_panel_context_menu(
     has_unstaged_changes: bool,
     has_new_changes: bool,
     has_untracked_files: bool,
+    has_discardable_unstaged_changes: bool,
     has_stash_items: bool,
     group_by: GitPanelGroupBy,
     include_copy_paths: bool,
@@ -411,6 +414,11 @@ fn git_panel_context_menu(
                 !has_untracked_files,
                 "Trash Untracked Files",
                 TrashUntrackedFiles.boxed_clone(),
+            )
+            .action_disabled_when(
+                !has_discardable_unstaged_changes,
+                "Discard All Unstaged Changes",
+                DiscardAllUnstagedChanges.boxed_clone(),
             )
     })
 }
@@ -7199,6 +7207,7 @@ impl GitPanel {
         let has_unstaged_changes = self.has_unstaged_changes();
         let has_new_changes = self.new_count > 0;
         let has_untracked_files = self.has_untracked_files();
+        let has_discardable_unstaged_changes = self.has_discardable_unstaged_changes(cx);
         let has_stash_items = self.stash_entries.entries.len() > 0;
         let group_by = GitPanelSettings::get_global(cx).group_by;
 
@@ -7219,6 +7228,7 @@ impl GitPanel {
                     has_unstaged_changes,
                     has_new_changes,
                     has_untracked_files,
+                    has_discardable_unstaged_changes,
                     has_stash_items,
                     group_by,
                     false,
@@ -9176,6 +9186,7 @@ impl GitPanel {
         let has_unstaged_changes = self.has_unstaged_changes();
         let has_new_changes = self.new_count > 0;
         let has_untracked_files = self.has_untracked_files();
+        let has_discardable_unstaged_changes = self.has_discardable_unstaged_changes(cx);
         let has_staged_tracked_changes = target_entry_index
             .and_then(|entry_index| self.directory_descendants(entry_index))
             .map_or_else(
@@ -9190,6 +9201,7 @@ impl GitPanel {
             has_unstaged_changes,
             has_new_changes,
             has_untracked_files,
+            has_discardable_unstaged_changes,
             has_stash_items,
             GitPanelSettings::get_global(cx).group_by,
             include_copy_paths,
@@ -10105,6 +10117,7 @@ impl Render for GitPanel {
                     .on_action(cx.listener(Self::unstage_all))
                     .on_action(cx.listener(Self::restore_tracked_files))
                     .on_action(cx.listener(Self::clean_all))
+                    .on_action(cx.listener(Self::discard_all_unstaged_changes))
                     .on_action(cx.listener(Self::generate_commit_message_action))
                     .on_action(cx.listener(Self::stash_all))
                     .on_action(cx.listener(Self::stash_tracked))
@@ -10860,7 +10873,7 @@ mod tests {
 
     use super::*;
 
-    fn init_test(cx: &mut gpui::TestAppContext) {
+    pub(super) fn init_test(cx: &mut gpui::TestAppContext) {
         zlog::init_test();
 
         cx.update(|cx| {
@@ -11055,7 +11068,10 @@ mod tests {
         })
     }
 
-    async fn await_git_panel_entries(panel: &Entity<GitPanel>, cx: &mut VisualTestContext) {
+    pub(super) async fn await_git_panel_entries(
+        panel: &Entity<GitPanel>,
+        cx: &mut VisualTestContext,
+    ) {
         let handle = cx.update_window_entity(panel, |panel, _, _| {
             std::mem::replace(&mut panel.update_visible_entries_task, Task::ready(()))
         });
@@ -16679,7 +16695,7 @@ mod tests {
 
     /// Creates a project with the given HEAD, index and working tree contents,
     /// then opens the Git panel grouped by staging state.
-    async fn setup_git_panel_with_index_contents(
+    pub(super) async fn setup_git_panel_with_index_contents(
         cx: &mut TestAppContext,
         head: &[(&str, &str)],
         index: &[(&str, &str)],
@@ -16746,7 +16762,7 @@ mod tests {
     }
 
     /// Returns the working tree and index contents of `path`.
-    async fn worktree_and_index(fs: &FakeFs, path: &str) -> (String, Option<String>) {
+    pub(super) async fn worktree_and_index(fs: &FakeFs, path: &str) -> (String, Option<String>) {
         let worktree = fs
             .load(&Path::new(path!("/project")).join(path))
             .await
