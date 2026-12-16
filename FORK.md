@@ -67,9 +67,10 @@ gh pr create --repo zed-industries/zed
 Release build, installed to `/Applications/Zed.app`:
 
 ```sh
-script/bundle-mac -i
+MACOS_SIGNING_KEY=ZedLocal script/bundle-mac -i
 ```
 
+- `MACOS_SIGNING_KEY` signs the app with the `ZedLocal` certificate (see "Signing certificate" below). Without it, the app gets an ad-hoc signature that changes on every build. macOS then treats each build as a new app and asks for the keychain password on launch.
 - The script ends with `exit 1` from the DMG step after the install succeeds. That is harmless.
 - It needs Xcode's Metal toolchain: `xcodebuild -downloadComponent MetalToolchain`.
 - The official app is backed up at `~/Applications/Zed-1.31.0-official.app`.
@@ -79,10 +80,23 @@ Dev build for quick UI checks (about 15 s to 2 min incremental):
 
 ```sh
 cargo build -p zed
-ZED_RELEASE_CHANNEL=dev ZED_DEVELOPMENT_USE_KEYCHAIN=1 target/debug/zed
+ZED_RELEASE_CHANNEL=dev target/debug/zed
 ```
 
-The tag is the stable channel, so without `ZED_RELEASE_CHANNEL=dev` the dev binary sees the installed Zed and quits. The keychain variable shares Zed login and API keys. Thread history stays separate.
+- The tag is the stable channel, so without `ZED_RELEASE_CHANNEL=dev` the dev binary sees the installed Zed and quits.
+- The dev build keeps its Zed login and API keys in `~/.config/zed/development_credentials`, a plain-text file, not in the keychain. Sign in and add API keys once in the dev build. Thread history is also separate.
+- Do not set `ZED_DEVELOPMENT_USE_KEYCHAIN=1`. It shares the keychain login, but every rebuild changes the binary's signature, so macOS asks for the keychain password on each launch.
+
+### Signing certificate
+
+A one-time setup, so that macOS remembers "Always Allow" for the keychain across rebuilds.
+
+1. Open Keychain Access and select **Keychain Access → Certificate Assistant → Create a Certificate…**
+2. Set **Name** to `ZedLocal` (no spaces: `script/bundle-mac` does not quote it), **Identity Type** to **Self Signed Root** and **Certificate Type** to **Code Signing**. Select **Let me override defaults** and set **Validity Period** to `3650` days. The default is 365 days, and `codesign` refuses an expired certificate. Keep the defaults on the other screens. Click **Create**.
+3. Check it: `security find-identity -p codesigning` lists `ZedLocal`.
+4. Build and install with `MACOS_SIGNING_KEY=ZedLocal script/bundle-mac -i`. On the first launch, enter the password and click **Always Allow**.
+
+If `codesign` reports that the certificate is not trusted, open the certificate in Keychain Access and set **Trust → Code Signing** to **Always Trust**.
 
 ## Set up on a new machine
 
