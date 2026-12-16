@@ -95,6 +95,10 @@ actions!(
         RestoreTrackedFiles,
         /// Moves all untracked files to trash.
         TrashUntrackedFiles,
+        /// Discards all unstaged changes: restores tracked files to their
+        /// staged version and moves untracked files to trash. Keeps staged
+        /// changes and ignored files.
+        DiscardAllUnstagedChanges,
         /// Undoes the last commit, keeping changes in the working directory.
         Uncommit,
         /// Pushes commits to the remote repository.
