@@ -11,11 +11,11 @@ A personal build of [Zed](https://github.com/zed-industries/zed) with my own cha
 | `origin` | This fork, `MananTank/zed`. |
 | `upstream` | `zed-industries/zed`. |
 
-`custom` is currently based on **v1.31.0**.
+`custom` is currently based on **v1.33.0**.
 
 ## Changes in this fork
 
-See [FORK_CHANGES.md](FORK_CHANGES.md). To see the commits: `git log --oneline v1.31.0..custom` (use the current base tag).
+See [FORK_CHANGES.md](FORK_CHANGES.md). To see the commits: `git log --oneline v1.33.0..custom` (use the current base tag).
 
 ## Make a change
 
@@ -41,6 +41,7 @@ Then rebuild and install (below), and update the "based on" version at the top o
 
 - Merge each stable release soon after it ships. Skipping versions makes conflicts bigger.
 - `git config rerere.enabled true` is set, so git reuses conflict fixes it has seen before.
+- This clone is shallow. If `git merge` reports "refusing to merge unrelated histories", run `git fetch upstream --deepen=300` and merge again. That fetches the older commits that connect the two releases.
 - To see everything this fork changes: `git diff v1.32.0 custom` (use the current base tag).
 - Keep `main` in sync with GitHub's "Sync fork" button or `git push origin upstream/main:main`.
 
